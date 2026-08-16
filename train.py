@@ -1,185 +1,201 @@
+import argparse
 import random
 import time
+from collections.abc import Callable
+from pathlib import Path
 
 import h5py
 import numpy as np
 import schedulefree
 import torch
-from model import NanoTabPFNClassifier, NanoTabPFNModel
-from sklearn.datasets import *
+from sklearn.datasets import load_breast_cancer
 from sklearn.metrics import accuracy_score, balanced_accuracy_score, roc_auc_score
 from sklearn.model_selection import train_test_split
 from torch import nn
 from torch.utils.data import DataLoader
 
+from nanoTabPFN.model import NanoTabPFNClassifier, NanoTabPFNModel
 
-def set_randomness_seed(seed):
+
+def set_randomness_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
 
-set_randomness_seed(0)
 
-def get_default_device():
-    device = "cpu"
-    if torch.backends.mps.is_available(): device = "mps"
-    if torch.cuda.is_available(): device = "cuda"
-    return device
+def get_default_device() -> str:
+    if torch.cuda.is_available():
+        return 'cuda'
+    if torch.backends.mps.is_available():
+        return 'mps'
+    return 'cpu'
 
-datasets = []
-datasets.append(train_test_split(*load_breast_cancer(return_X_y=True), test_size=0.5, random_state=0))
 
-def eval(classifier):
-    scores = {
-        "roc_auc": 0,
-        "acc": 0,
-        "balanced_acc": 0
-    }
-    for  X_train, X_test, y_train, y_test in datasets:
-         classifier.fit(X_train, y_train)
-         prob = classifier.predict_proba(X_test)
-         pred = prob.argmax(axis=1) # avoid a second forward pass by not calling predict
-         if prob.shape[1]==2:
-             prob = prob[:,1]
-         scores["roc_auc"] += float(roc_auc_score(y_test, prob, multi_class="ovr"))
-         scores["acc"] += float(accuracy_score(y_test, pred))
-         scores["balanced_acc"] += float(balanced_accuracy_score(y_test, pred))
-    scores = {k:v/len(datasets) for k,v in scores.items()}
-    return scores
+DATASETS = [
+    train_test_split(
+        *load_breast_cancer(return_X_y=True), test_size=0.5, random_state=0
+    )
+]
 
-def train(model: NanoTabPFNModel, prior: DataLoader,
-          lr: float = 1e-4, device: torch.device = None, steps_per_eval=10, eval_func=None):
-    """
-    Trains our model on the given prior using the given criterion.
 
-    Args:
-        model: (NanoTabPFNModel) our PyTorch model
-        prior: (DataLoader) torch-compatible dataloader
-        lr: (float) learning rate
-        device: (torch.device) the device we are using
-        steps_per_eval: (int) how many steps we wait before running evaluation again
-        eval_func: a function that takes in a classifier and returns a dict containing the average scores
-                   for some metrics and datasets
+def evaluate(classifier: NanoTabPFNClassifier) -> dict[str, float]:
+    scores = {'roc_auc': 0.0, 'acc': 0.0, 'balanced_acc': 0.0}
+    for X_train, X_test, y_train, y_test in DATASETS:
+        classifier.fit(X_train, y_train)
+        probability = classifier.predict_proba(X_test)
+        prediction = probability.argmax(axis=1)
+        auc_probability = (
+            probability[:, 1] if probability.shape[1] == 2 else probability
+        )
+        scores['roc_auc'] += float(
+            roc_auc_score(y_test, auc_probability, multi_class='ovr')
+        )
+        scores['acc'] += float(accuracy_score(y_test, prediction))
+        scores['balanced_acc'] += float(
+            balanced_accuracy_score(y_test, prediction)
+        )
+    return {name: score / len(DATASETS) for name, score in scores.items()}
 
-    Returns:
-        (model) our trained numpy model
-        (list) a list containing our eval history, each entry is the real time used for training so far together
-               with a dict mapping metric names to their average values accross a list of datasets
-    """
-    if not device:
-        device = get_default_device()
+
+def train(
+    model: NanoTabPFNModel,
+    prior: DataLoader,
+    lr: float = 1e-4,
+    device: torch.device | str | None = None,
+    steps_per_eval: int = 10,
+    eval_func: Callable[[NanoTabPFNClassifier], dict[str, float]] | None = None,
+) -> tuple[NanoTabPFNModel, list[tuple[float, dict[str, float]]]]:
+    device = get_default_device() if device is None else device
     model.to(device)
-    optimizer = schedulefree.AdamWScheduleFree(model.parameters(), lr=lr, weight_decay=0.0)
+    optimizer = schedulefree.AdamWScheduleFree(
+        model.parameters(), lr=lr, weight_decay=0.0
+    )
     criterion = nn.CrossEntropyLoss()
-
     model.train()
     optimizer.train()
 
-    train_time = 0
-    eval_history=[]
+    train_time = 0.0
+    eval_history = []
     try:
         for step, full_data in enumerate(prior):
-            step_start_time = time.time()
-            train_test_split_index = full_data["train_test_split_index"]
-            #if (torch.isnan(data[0]).any() or torch.isnan(data[1]).any()):
-            #    continue
-            data = (full_data["x"].to(device),
-                    full_data["y"][:, :train_test_split_index].to(device))
-            targets = full_data["y"].to(device)
-
-            output = model(data, train_test_split_index=train_test_split_index)
-            targets = targets[:, train_test_split_index:]
-
-            targets = targets.reshape((-1,)).to(torch.long)
-            output = output.view(-1, output.shape[-1])
-
-            loss = criterion(output, targets).mean()
+            started = time.time()
+            split = full_data['train_test_split_index']
+            data = (
+                full_data['x'].to(device),
+                full_data['y'][:, :split].to(device),
+            )
+            targets = full_data['y'][:, split:].reshape(-1).to(device, torch.long)
+            output = model(data, train_test_split_index=split).view(
+                -1, model.decoder.linear2.out_features
+            )
+            loss = criterion(output, targets)
             loss.backward()
-            total_loss = loss.item()
-
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
             optimizer.zero_grad()
-            step_train_duration = time.time() - step_start_time
-            train_time += step_train_duration
+            train_time += time.time() - started
 
-            # evaluate
-            if step % steps_per_eval == steps_per_eval-1 and eval_func is not None:
-                model.eval()
-                optimizer.eval()
+            if step % steps_per_eval != steps_per_eval - 1:
+                continue
+            if eval_func is None:
+                print(f'time {train_time:7.1f}s | loss {loss.item():7.4f}')
+                continue
 
-                classifier = NanoTabPFNClassifier(model, device)
-                scores = eval_func(classifier)
-                eval_history.append((train_time, scores))
-                score_str = " | ".join([f"{k} {v:7.4f}" for k,v in scores.items()])
-                print(f"time {train_time:7.1f}s | loss {total_loss:7.4f} | {score_str}")
-
-                model.train()
-                optimizer.train()
-            elif step % steps_per_eval == steps_per_eval-1 and eval_func is None:
-                print(f"time {train_time:7.1f}s | loss {total_loss:7.4f}")
+            model.eval()
+            optimizer.eval()
+            scores = eval_func(NanoTabPFNClassifier(model, device))
+            eval_history.append((train_time, scores))
+            score_text = ' | '.join(
+                f'{name} {score:7.4f}' for name, score in scores.items()
+            )
+            print(
+                f'time {train_time:7.1f}s | loss {loss.item():7.4f} | {score_text}'
+            )
+            model.train()
+            optimizer.train()
     except KeyboardInterrupt:
         pass
 
+    optimizer.eval()
+    model.eval()
     return model, eval_history
 
 
 class PriorDumpDataLoader(DataLoader):
-    """DataLoader that loads synthetic prior data from an HDF5 dump.
-
-    Args:
-        filename (str): Path to the HDF5 file.
-        num_steps (int): Number of batches per epoch.
-        batch_size (int): Batch size.
-        device (torch.device): Device to load tensors onto.
-    """
-
-    def __init__(self, filename, num_steps, batch_size, device=None):
+    def __init__(
+        self,
+        filename: str | Path,
+        num_steps: int,
+        batch_size: int,
+        device: torch.device | str | None = None,
+    ) -> None:
         self.filename = filename
         self.num_steps = num_steps
         self.batch_size = batch_size
-        self.device = device
+        self.device = get_default_device() if device is None else device
         self.pointer = 0
-        if device is None:
-            device = get_default_device()
-        with h5py.File(self.filename, "r") as f:
-            self.max_num_classes = f["max_num_classes"][0]
+        with h5py.File(self.filename, 'r') as file:
+            self.max_num_classes = int(file['max_num_classes'][0])
 
     def __iter__(self):
-        with h5py.File(self.filename, "r") as f:
+        with h5py.File(self.filename, 'r') as file:
             for _ in range(self.num_steps):
                 end = self.pointer + self.batch_size
-                num_features = f["num_features"][self.pointer : end].max()
-                num_datapoints_batch = f["num_datapoints"][self.pointer:end]
-                max_seq_in_batch = int(num_datapoints_batch.max())
-                x = torch.from_numpy(f["X"][self.pointer:end, :max_seq_in_batch, :num_features])
-                y = torch.from_numpy(f["y"][self.pointer:end, :max_seq_in_batch])
-                train_test_split_index = f["single_eval_pos"][self.pointer : end]
-
-                self.pointer += self.batch_size
-                if self.pointer >= f["X"].shape[0]:
-                    print("""Finished iteration over all stored datasets! """)
-                    self.pointer = 0
-
-                yield dict(
-                    x=x.to(self.device),
-                    y=y.to(self.device),
-                    train_test_split_index=train_test_split_index[0].item(),
+                num_features = int(file['num_features'][self.pointer : end].max())
+                num_rows = int(
+                    file['num_datapoints'][self.pointer : end].max()
                 )
+                x = torch.from_numpy(
+                    file['X'][self.pointer : end, :num_rows, :num_features]
+                )
+                y = torch.from_numpy(file['y'][self.pointer : end, :num_rows])
+                split = int(file['single_eval_pos'][self.pointer : end][0])
+                self.pointer += self.batch_size
+                if self.pointer >= file['X'].shape[0]:
+                    self.pointer = 0
+                yield {
+                    'x': x.to(self.device),
+                    'y': y.to(self.device),
+                    'train_test_split_index': split,
+                }
 
-    def __len__(self):
+    def __len__(self) -> int:
         return self.num_steps
 
-if __name__ == "__main__":
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--prior', type=Path, default=Path('300k_150x5_2.h5'))
+    parser.add_argument('--output', type=Path, default=Path('model.pth'))
+    parser.add_argument('--steps', type=int, default=2500)
+    parser.add_argument('--batch-size', type=int, default=32)
+    parser.add_argument('--lr', type=float, default=4e-3)
+    parser.add_argument('--steps-per-eval', type=int, default=25)
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    set_randomness_seed(0)
     device = get_default_device()
-    model = NanoTabPFNModel(
-        embedding_size=96,
-        num_attention_heads=4,
-        mlp_hidden_size=192,
-        num_layers=3,
-        num_outputs=2
+    model = NanoTabPFNModel()
+    prior = PriorDumpDataLoader(
+        args.prior, args.steps, args.batch_size, device=device
     )
-    prior = PriorDumpDataLoader("300k_150x5_2.h5", num_steps=2500, batch_size=32, device=device)
-    model, history = train(model, prior, lr=4e-3, steps_per_eval=25)
-    print("Final evaluation:")
-    print(eval(NanoTabPFNClassifier(model, device)))
+    model, _history = train(
+        model,
+        prior,
+        lr=args.lr,
+        device=device,
+        steps_per_eval=args.steps_per_eval,
+        eval_func=evaluate,
+    )
+    print('Final evaluation:')
+    print(evaluate(NanoTabPFNClassifier(model, device)))
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), args.output)
+    print(f'Saved checkpoint to {args.output}')
+
+
+if __name__ == '__main__':
+    main()

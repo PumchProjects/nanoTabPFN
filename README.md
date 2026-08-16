@@ -11,7 +11,7 @@ pip install numpy torch schedulefree h5py scikit-learn openml seaborn
 
 ### Our Code
 
-- `model.py` contains the implementation of the architecture and a sklearn-like interface in less than 200 lines of code. 
+- `model.py` contains the architecture, checkpoint loading, cell embeddings, and a sklearn-like interface.
 - `train.py` implements a simple training loop and prior dump data loader in under 200 lines
 - `experiment.ipynb` will recreate the experiment from the [paper](https://arxiv.org/pdf/2511.03634) (requires `pip install tabpfn==2.2.1`)
 
@@ -26,7 +26,13 @@ cd nanoTabPFN
 # download data dump
 curl -L -o 300k_150x5_2.h5 "https://ndownloader.figshare.com/files/58932628?private_link=63fc1ada93e42e388e63"
 
-python train.py
+uv run --no-sync python train.py --output model.pth
+```
+
+For a short checkpoint/save smoke test, run:
+
+```bash
+uv run --no-sync python train.py --steps 1 --output /tmp/nanotabpfn-smoke.pth
 ```
 
 #### Step by Step explanation:
@@ -40,13 +46,7 @@ from train import train, get_default_device
 ```
 Then we instantiate our model
 ```py
-model = NanoTabPFNModel(
-    embedding_size=96,
-    num_attention_heads=4,
-    mlp_hidden_size=192,
-    num_layers=3,
-    num_outputs=2
-)
+model = NanoTabPFNModel()
 ```
 and our dataloader
 ```py
@@ -85,6 +85,11 @@ pred = clf.predict(X_test)
 print('ROC AUC', roc_auc_score(y_test, prob))
 print('Accuracy', accuracy_score(y_test, pred))
 ```
+
+`NanoTabPFNClassifier.from_checkpoint("model.pth", device)` restores the default
+architecture. `get_cell_embeddings(X_test)` returns the final transformer layer's
+query feature-cell embeddings with shape `(rows, features, 96)`; the target token
+is not included.
 
 ### TFM-Playground
 

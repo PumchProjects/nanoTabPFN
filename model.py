@@ -1,195 +1,232 @@
+from pathlib import Path
+
 import numpy as np
 import torch
 import torch.nn.functional as F
+from numpy.typing import NDArray
 from torch import nn
-from torch.nn.modules.transformer import MultiheadAttention, Linear, LayerNorm
+from torch.nn.modules.transformer import LayerNorm, Linear, MultiheadAttention
+
+DEFAULT_EMBEDDING_SIZE = 96
+DEFAULT_NUM_ATTENTION_HEADS = 4
+DEFAULT_MLP_HIDDEN_SIZE = 192
+DEFAULT_NUM_LAYERS = 3
+DEFAULT_NUM_OUTPUTS = 2
+
 
 class NanoTabPFNModel(nn.Module):
-    def __init__(self, embedding_size: int, num_attention_heads: int, mlp_hidden_size: int, num_layers: int, num_outputs: int):
-        """ Initializes the feature/target encoder, transformer stack and decoder """
+    def __init__(
+        self,
+        embedding_size: int = DEFAULT_EMBEDDING_SIZE,
+        num_attention_heads: int = DEFAULT_NUM_ATTENTION_HEADS,
+        mlp_hidden_size: int = DEFAULT_MLP_HIDDEN_SIZE,
+        num_layers: int = DEFAULT_NUM_LAYERS,
+        num_outputs: int = DEFAULT_NUM_OUTPUTS,
+    ) -> None:
         super().__init__()
         self.feature_encoder = FeatureEncoder(embedding_size)
         self.target_encoder = TargetEncoder(embedding_size)
-        self.transformer_blocks = nn.ModuleList()
-        for _ in range(num_layers):
-            self.transformer_blocks.append(TransformerEncoderLayer(embedding_size, num_attention_heads, mlp_hidden_size))
+        self.transformer_blocks = nn.ModuleList(
+            TransformerEncoderLayer(
+                embedding_size, num_attention_heads, mlp_hidden_size
+            )
+            for _ in range(num_layers)
+        )
         self.decoder = Decoder(embedding_size, mlp_hidden_size, num_outputs)
 
-    def forward(self, src: tuple[torch.Tensor, torch.Tensor], train_test_split_index: int) -> torch.Tensor:
+    def encode_table(
+        self,
+        src: tuple[torch.Tensor, torch.Tensor],
+        train_test_split_index: int,
+    ) -> torch.Tensor:
         x_src, y_src = src
-        # we expect the labels to look like (batches, num_train_datapoints, 1),
-        # so we add the last dimension if it is missing
-        if len(y_src.shape) < len(x_src.shape):
+        if y_src.ndim < x_src.ndim:
             y_src = y_src.unsqueeze(-1)
-        # from here on B=Batches, R=Rows, C=Columns, E=embedding size
-        # converts scalar values to embeddings, so (B,R,C-1) -> (B,R,C-1,E)
         x_src = self.feature_encoder(x_src, train_test_split_index)
-        num_rows = x_src.shape[1]
-        # padds the y_train up to y by using the mean,
-        # then converts scalar values to embeddings (B,R,1,E)
-        y_src = self.target_encoder(y_src, num_rows)
-        # concatenates the feature embeddings with the target embeddings
-        # to give us the full table of embeddings (B,R,C,E))
-        src = torch.cat([x_src, y_src], 2)
-        # repeatedly applies the transformer block on (B,R,C,E)
+        y_src = self.target_encoder(y_src, x_src.shape[1])
+        table = torch.cat((x_src, y_src), dim=2)
         for block in self.transformer_blocks:
-            src = block(src, train_test_split_index=train_test_split_index)
-        # selects the target embeddings (B,num_targets,1,E)
-        output = src[:, train_test_split_index:, -1, :]
-        # runs the embeddings through the decoder to get
-        # the logits of our predictions (B,num_targets,num_classes)
-        output = self.decoder(output)
-        return output
+            table = block(table, train_test_split_index)
+        return table
+
+    def forward(
+        self,
+        src: tuple[torch.Tensor, torch.Tensor],
+        train_test_split_index: int,
+    ) -> torch.Tensor:
+        table = self.encode_table(src, train_test_split_index)
+        return self.decoder(table[:, train_test_split_index:, -1])
+
+    def cell_embeddings(
+        self,
+        src: tuple[torch.Tensor, torch.Tensor],
+        train_test_split_index: int,
+    ) -> torch.Tensor:
+        table = self.encode_table(src, train_test_split_index)
+        return table[:, train_test_split_index:, :-1]
 
 
 class FeatureEncoder(nn.Module):
-    def __init__(self, embedding_size: int):
-        """ Creates the linear layer that we will use to embed our features. """
+    def __init__(self, embedding_size: int) -> None:
         super().__init__()
         self.linear_layer = nn.Linear(1, embedding_size)
 
     def forward(self, x: torch.Tensor, train_test_split_index: int) -> torch.Tensor:
-        """
-        Normalizes all the features based on the mean and std of the features of the training data,
-        clips them between -100 and 100, then applies a linear layer to embed the features.
-
-        Args:
-            x: (torch.Tensor) a tensor of shape (batch_size, num_rows, num_features)
-            train_test_split_index: (int) the number of datapoints in X_train
-        Returns:
-            (torch.Tensor) a tensor of shape (batch_size, num_rows, num_features, embedding_size), representing
-                           the embeddings of the features
-        """
         x = x.unsqueeze(-1)
-        mean = torch.mean(x[:, :train_test_split_index], dim=1, keepdims=True)
-        std = torch.std(x[:, :train_test_split_index], dim=1, keepdims=True) + 1e-20
-        x = (x-mean)/std
-        x = torch.clip(x, min=-100, max=100)
-        return self.linear_layer(x)
+        context = x[:, :train_test_split_index]
+        x = (x - context.mean(dim=1, keepdim=True)) / (
+            context.std(dim=1, keepdim=True) + 1e-20
+        )
+        return self.linear_layer(torch.clip(x, min=-100, max=100))
+
 
 class TargetEncoder(nn.Module):
-    def __init__(self, embedding_size: int):
-        """ Creates the linear layer that we will use to embed our targets. """
+    def __init__(self, embedding_size: int) -> None:
         super().__init__()
         self.linear_layer = nn.Linear(1, embedding_size)
 
     def forward(self, y_train: torch.Tensor, num_rows: int) -> torch.Tensor:
-        """
-        Padds up y_train to the full length of y using the mean per dataset and then embeds it using a linear layer
+        padding = y_train.mean(dim=1, keepdim=True).repeat(
+            1, num_rows - y_train.shape[1], 1
+        )
+        return self.linear_layer(torch.cat((y_train, padding), dim=1).unsqueeze(-1))
 
-        Args:
-            y_train: (torch.Tensor) a tensor of shape (batch_size, num_train_datapoints, 1)
-            num_rows: (int) the full length of y
-        Returns:
-            (torch.Tensor) a tensor of shape (batch_size, num_rows, 1, embedding_size), representing
-                           the embeddings of the targets
-        """
-        # nan padding & nan handler instead?
-        mean = torch.mean(y_train, dim=1, keepdim=True)
-        padding = mean.repeat(1, num_rows-y_train.shape[1], 1)
-        y = torch.cat([y_train, padding], dim=1)
-        y = y.unsqueeze(-1)
-        return self.linear_layer(y)
 
 class TransformerEncoderLayer(nn.Module):
-    """
-    Modified version of older version of https://github.com/pytorch/pytorch/blob/v2.6.0/torch/nn/modules/transformer.py#L630
-    """
-    def __init__(self, embedding_size: int, nhead: int, mlp_hidden_size: int,
-                 layer_norm_eps: float = 1e-5, batch_first: bool = True,
-                 device=None, dtype=None):
+    def __init__(
+        self,
+        embedding_size: int,
+        nhead: int,
+        mlp_hidden_size: int,
+        layer_norm_eps: float = 1e-5,
+        batch_first: bool = True,
+        device=None,
+        dtype=None,
+    ) -> None:
         super().__init__()
-        self.self_attention_between_datapoints = MultiheadAttention(embedding_size, nhead, batch_first=batch_first, device=device, dtype=dtype)
-        self.self_attention_between_features = MultiheadAttention(embedding_size, nhead, batch_first=batch_first, device=device, dtype=dtype)
-
-        self.linear1 = Linear(embedding_size, mlp_hidden_size, device=device, dtype=dtype)
-        self.linear2 = Linear(mlp_hidden_size, embedding_size, device=device, dtype=dtype)
-
-        self.norm1 = LayerNorm(embedding_size, eps=layer_norm_eps, device=device, dtype=dtype)
-        self.norm2 = LayerNorm(embedding_size, eps=layer_norm_eps, device=device, dtype=dtype)
-        self.norm3 = LayerNorm(embedding_size, eps=layer_norm_eps, device=device, dtype=dtype)
+        self.self_attention_between_datapoints = MultiheadAttention(
+            embedding_size,
+            nhead,
+            batch_first=batch_first,
+            device=device,
+            dtype=dtype,
+        )
+        self.self_attention_between_features = MultiheadAttention(
+            embedding_size,
+            nhead,
+            batch_first=batch_first,
+            device=device,
+            dtype=dtype,
+        )
+        self.linear1 = Linear(
+            embedding_size, mlp_hidden_size, device=device, dtype=dtype
+        )
+        self.linear2 = Linear(
+            mlp_hidden_size, embedding_size, device=device, dtype=dtype
+        )
+        self.norm1 = LayerNorm(
+            embedding_size, eps=layer_norm_eps, device=device, dtype=dtype
+        )
+        self.norm2 = LayerNorm(
+            embedding_size, eps=layer_norm_eps, device=device, dtype=dtype
+        )
+        self.norm3 = LayerNorm(
+            embedding_size, eps=layer_norm_eps, device=device, dtype=dtype
+        )
 
     def forward(self, src: torch.Tensor, train_test_split_index: int) -> torch.Tensor:
-        """
-        Takes the embeddings of the table as input and applies self-attention between features and self-attention between datapoints
-        followed by a simple 2 layer MLP.
-
-        Args:
-            src: (torch.Tensor) a tensor of shape (batch_size, num_rows, num_features, embedding_size) that contains all the embeddings
-                                for all the cells in the table
-            train_test_split_index: (int) the length of X_train
-        Returns
-            (torch.Tensor) a tensor of shape (batch_size, num_rows, num_features, embedding_size)
-        """
         batch_size, rows_size, col_size, embedding_size = src.shape
-        # attention between features
-        src = src.reshape(batch_size*rows_size, col_size, embedding_size)
-        src = self.self_attention_between_features(src, src, src)[0]+src
-        src = src.reshape(batch_size, rows_size, col_size, embedding_size)
-        src = self.norm1(src)
-        # attention between datapoints
-        src = src.transpose(1, 2)
-        src = src.reshape(batch_size*col_size, rows_size, embedding_size)
-        # training data attends to itself
-        src_left = self.self_attention_between_datapoints(src[:,:train_test_split_index], src[:,:train_test_split_index], src[:,:train_test_split_index])[0]
-        # test data attends to the training data
-        src_right = self.self_attention_between_datapoints(src[:,train_test_split_index:], src[:,:train_test_split_index], src[:,:train_test_split_index])[0]
-        src = torch.cat([src_left, src_right], dim=1)+src
-        src = src.reshape(batch_size, col_size, rows_size, embedding_size)
-        src = src.transpose(2, 1)
+
+        src = src.reshape(batch_size * rows_size, col_size, embedding_size)
+        src = self.self_attention_between_features(src, src, src)[0] + src
+        src = self.norm1(
+            src.reshape(batch_size, rows_size, col_size, embedding_size)
+        )
+
+        src = src.transpose(1, 2).reshape(
+            batch_size * col_size, rows_size, embedding_size
+        )
+        context = src[:, :train_test_split_index]
+        train = self.self_attention_between_datapoints(
+            context, context, context
+        )[0]
+        query = self.self_attention_between_datapoints(
+            src[:, train_test_split_index:], context, context
+        )[0]
+        src = torch.cat((train, query), dim=1) + src
+        src = src.reshape(batch_size, col_size, rows_size, embedding_size).transpose(
+            2, 1
+        )
         src = self.norm2(src)
-        # MLP after attention
-        src = self.linear2(F.gelu(self.linear1(src))) + src
-        src = self.norm3(src)
-        return src
+        return self.norm3(self.linear2(F.gelu(self.linear1(src))) + src)
+
 
 class Decoder(nn.Module):
-    def __init__(self, embedding_size: int, mlp_hidden_size: int, num_outputs: int):
-        """ Initializes the linear layers for use in the forward """
+    def __init__(
+        self, embedding_size: int, mlp_hidden_size: int, num_outputs: int
+    ) -> None:
         super().__init__()
         self.linear1 = nn.Linear(embedding_size, mlp_hidden_size)
         self.linear2 = nn.Linear(mlp_hidden_size, num_outputs)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Applies an MLP to the embeddings to get the logits
-
-        Args:
-            x: (torch.Tensor) a tensor of shape (batch_size, num_rows, embedding_size)
-        Returns:
-            (torch.Tensor) a tensor of shape (batch_size, num_rows, num_outputs)
-        """
         return self.linear2(F.gelu(self.linear1(x)))
 
-class NanoTabPFNClassifier():
-    """ scikit-learn like interface """
-    def __init__(self, model: NanoTabPFNModel, device: torch.device):
-        self.model = model.to(device)
-        self.device = device
 
-    def fit(self, X_train: np.array, y_train: np.array):
-        """ stores X_train and y_train for later use, also computes the highest class number occuring in num_classes """
-        self.X_train = X_train
-        self.y_train = y_train
-        self.num_classes = max(set(y_train))+1
+class NanoTabPFNClassifier:
+    def __init__(self, model: NanoTabPFNModel, device: torch.device | str) -> None:
+        self.device = torch.device(device)
+        self.model = model.to(self.device).eval()
 
-    def predict_proba(self, X_test: np.array) -> np.array:
-        """
-        creates (x,y), runs it through our PyTorch Model, cuts off the classes that didn't appear in the training data
-        and applies softmax to get the probabilities
-        """
-        x = np.concatenate((self.X_train, X_test))
-        y = self.y_train
+    @classmethod
+    def from_checkpoint(
+        cls, path: str | Path, device: torch.device | str
+    ) -> 'NanoTabPFNClassifier':
+        model = NanoTabPFNModel()
+        state_dict = torch.load(path, map_location=device, weights_only=True)
+        model.load_state_dict(state_dict)
+        return cls(model, device)
+
+    def fit(self, X_train: NDArray, y_train: NDArray) -> 'NanoTabPFNClassifier':
+        X_train = np.asarray(X_train, dtype=np.float32)
+        observed = np.isfinite(X_train)
+        counts = observed.sum(axis=0)
+        sums = np.where(observed, X_train, 0.0).sum(axis=0)
+        self.feature_means = np.divide(
+            sums,
+            counts,
+            out=np.zeros_like(sums, dtype=np.float32),
+            where=counts > 0,
+        )
+        self.X_train = np.where(observed, X_train, self.feature_means)
+        self.y_train = np.asarray(y_train, dtype=np.float32)
+        self.num_classes = int(self.y_train.max()) + 1
+        return self
+
+    def _input_tensors(
+        self, X_test: NDArray
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        X_test = np.asarray(X_test, dtype=np.float32)
+        X_test = np.where(np.isfinite(X_test), X_test, self.feature_means)
+        x = torch.from_numpy(np.concatenate((self.X_train, X_test))).unsqueeze(0)
+        y = torch.from_numpy(self.y_train).unsqueeze(0)
+        return x.to(self.device), y.to(self.device)
+
+    def predict_proba(self, X_test: NDArray) -> NDArray:
+        x, y = self._input_tensors(X_test)
         with torch.no_grad():
-            x = torch.from_numpy(x).unsqueeze(0).to(torch.float).to(self.device)  # introduce batch size 1
-            y = torch.from_numpy(y).unsqueeze(0).to(torch.float).to(self.device)
-            out = self.model((x, y), train_test_split_index=len(self.X_train)).squeeze(0)  # remove batch size 1
-            # our pretrained classifier supports up to num_outputs classes, if the dataset has less we cut off the rest
-            out = out[:, :self.num_classes]
-            # apply softmax to get a probability distribution
-            probabilities = F.softmax(out, dim=1)
-            return probabilities.to("cpu").numpy()
+            logits = self.model(
+                (x, y), train_test_split_index=len(self.X_train)
+            ).squeeze(0)
+        return F.softmax(logits[:, : self.num_classes], dim=1).cpu().numpy()
 
-    def predict(self, X_test: np.array) -> np.array:
-        predicted_probabilities = self.predict_proba(X_test)
-        return predicted_probabilities.argmax(axis=1)
+    def get_cell_embeddings(self, X_test: NDArray) -> NDArray[np.float32]:
+        x, y = self._input_tensors(X_test)
+        with torch.no_grad():
+            embeddings = self.model.cell_embeddings(
+                (x, y), train_test_split_index=len(self.X_train)
+            ).squeeze(0)
+        return embeddings.float().cpu().numpy()
+
+    def predict(self, X_test: NDArray) -> NDArray:
+        return self.predict_proba(X_test).argmax(axis=1)
